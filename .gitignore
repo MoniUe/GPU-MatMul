@@ -1,0 +1,5 @@
+prefs.json
+log/
+__pycache__/
+*.pyc
+.venv/
