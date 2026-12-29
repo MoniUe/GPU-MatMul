@@ -18,6 +18,8 @@ v2.1 · 2026-12-22：矩阵规模增加 10240 / 12288 / 14336 / 16384，自动�
 命令行自检：python gpu_bench_gui.py --selftest
 """
 
+import math
+import shutil
 import csv
 import ctypes
 import ctypes.wintypes as wt
@@ -123,8 +125,10 @@ __kernel void fma_burn(__global float *out, const int iters, const float seed) {
 
 FMA_CHAINS = 16
 
-NVIDIA_SMI = r"C:\Windows\System32\nvidia-smi.exe"
-TAIL = "power.draw,power.limit,utilization.gpu,temperature.gpu,clocks.sm,clocks.mem,memory.used,pcie.link.gen.current,pcie.link.width.current,enforced.power.limit,power.max_limit,pci.bus_id"
+NVIDIA_SMI = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "nvidia-smi.exe")
+if not os.path.isfile(NVIDIA_SMI):
+    NVIDIA_SMI = shutil.which("nvidia-smi.exe") or NVIDIA_SMI
+TAIL = "power.draw,power.limit,utilization.gpu,temperature.gpu,clocks.sm,clocks.mem,memory.used,pcie.link.gen.current,pcie.link.width.current,enforced.power.limit,power.max_limit,pci.bus_id,name"
 
 _POWER_LAST = {}
 
@@ -148,7 +152,8 @@ def _sane_power(gi, value, pmax, plimit):
 def load_prefs():
     try:
         with open(PREFS_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
@@ -444,20 +449,28 @@ def read_smi():
             capture_output=True, text=True, timeout=4,
             creationflags=0x08000000)
         rows = []
-        for line in out.stdout.strip().splitlines():
-            p = [x.strip() for x in line.split(",")]
+        if out.returncode:
+            return []
+        for fields in csv.reader(out.stdout.splitlines(), skipinitialspace=True):
+            p = [x.strip() for x in fields]
             if len(p) < 10:
                 continue
             def num(x):
                 try:
-                    return float(x)
+                    value = float(x)
+                    return value if math.isfinite(value) else None
                 except ValueError:
                     return None
             pmax = num(p[10]) if len(p) > 10 else None
             plim = num(p[9]) if len(p) > 9 else None
+            try:
+                bus = int(p[11].split(":")[-2], 16)
+            except (ValueError, IndexError):
+                bus = None
             rows.append({
+                "name": p[12] if len(p) > 12 else "",
                 "at": time.monotonic(),
-                "bus": int(p[11].split(":")[-2], 16) if len(p)>11 and ":" in p[11] else None,
+                "bus": bus,
                 "power": _sane_power(len(rows), num(p[0]), pmax, plim or num(p[1])),
                 "limit": num(p[1]) if num(p[1]) is not None else plim,
                 "max_limit": pmax, "util": num(p[2]),
@@ -811,10 +824,9 @@ class Osd:
                 return f"{'—':>{w}}{suffix}"
 
         lines = []
-        names = ["4060", "5070"]
         for i in range(2):
             r = rows[i] if i < len(rows) else None
-            lab = f"GPU{i} {names[i]}"
+            lab = f"GPU{i}"
             lines.append(
                 f"{lab:<10}"
                 + col(r.get("util") if r else None, "{:.0f}", 4, "%") + " "
@@ -855,9 +867,14 @@ def run_gui():
     import tkinter as tk
     from tkinter import ttk
 
-    devs = list_devices()
-    if not devs:
-        raise SystemExit("没有找到可用的 OpenCL 设备")
+    try:
+        devs = list_devices()
+        if not devs:
+            raise RuntimeError("没有找到可用的 OpenCL 设备")
+    except (cl.Error, RuntimeError) as exc:
+        from tkinter import messagebox
+        messagebox.showerror("无法初始化 OpenCL", f"请检查显卡连接和 OpenCL 驱动。\n{exc}")
+        return
 
     prefs = load_prefs()
     mon = Monitor()
@@ -898,12 +915,12 @@ def run_gui():
 
     card = ttk.Frame(mon_page, padding=10)
     card.pack(fill="x")
-    titles = ["RTX 4060 Laptop", "RTX 5070 (eGPU)", "GPU 2", "GPU 3"]
+    titles = [tk.StringVar(value=f"GPU {i}") for i in range(2)]
     value_labels = []
     for i in range(2):
         box = ttk.Frame(card, padding=8)
         box.grid(row=0, column=i, sticky="nsew", padx=6)
-        ttk.Label(box, text=titles[i], font=("Microsoft YaHei UI", 10, "bold"),
+        ttk.Label(box, textvariable=titles[i], font=("Microsoft YaHei UI", 10, "bold"),
                   foreground=accent).grid(row=0, column=0, columnspan=2, sticky="w")
         rows = [("利用率", "%", 0), ("功耗", " W", 0), ("温度", " ℃", 0),
                 ("核心频率", " MHz", 0), ("显存频率", " MHz", 0),
@@ -1040,14 +1057,14 @@ def run_gui():
         pymax = _nice_ceiling(max(60.0, peak_power * 1.15))
 
         panels = [
-            ("利用率 %", 100.0, [("4060", mon.hist_util[0], "#4fc3f7", g0u, "{:.0f}%"),
-                               ("5070", mon.hist_util[1], "#80deea", g1u, "{:.0f}%"),
+            ("利用率 %", 100.0, [("GPU0", mon.hist_util[0], "#4fc3f7", g0u, "{:.0f}%"),
+                               ("GPU1", mon.hist_util[1], "#80deea", g1u, "{:.0f}%"),
                                ("CPU", cpumon.hist_util, "#a5d6a7", cm.get("util"), "{:.0f}%")]),
-            ("温度 ℃", 100.0, [("4060", mon.hist_temp[0], "#e57373", g0t, "{:.0f}℃"),
-                              ("5070", mon.hist_temp[1], "#ffab91", g1t, "{:.0f}℃"),
+            ("温度 ℃", 100.0, [("GPU0", mon.hist_temp[0], "#e57373", g0t, "{:.0f}℃"),
+                              ("GPU1", mon.hist_temp[1], "#ffab91", g1t, "{:.0f}℃"),
                               ("CPU", cpumon.hist_temp, "#ffd54f", cm.get("temp"), "{:.0f}℃")]),
-            ("功耗 W", pymax, [("4060", mon.hist_power[0], "#ffb74d", g0p, "{:.0f}W"),
-                              ("5070", mon.hist_power[1], "#ffe082", g1p, "{:.0f}W"),
+            ("功耗 W", pymax, [("GPU0", mon.hist_power[0], "#ffb74d", g0p, "{:.0f}W"),
+                              ("GPU1", mon.hist_power[1], "#ffe082", g1p, "{:.0f}W"),
                               ("CPU", cpumon.hist_power, "#b39ddb", cm.get("power"), "{:.0f}W")]),
         ]
 
@@ -1102,6 +1119,8 @@ def run_gui():
         for i in range(2):
             lbls = value_labels[i]
             r = rows[i] if i < len(rows) else None
+            model = r.get("name") if r else None
+            titles[i].set(f"GPU {i} · {model or '暂无型号'}")
             def put(key, val, unit):
                 lb, u = lbls[key]
                 lb.configure(text="—" if val is None else f"{val:g}{u}")
@@ -1158,7 +1177,7 @@ def run_gui():
         p = mon.peak[0]
         cp = cpumon.peak
         peak_lbl.configure(
-            text=f"4060 峰值 {p['util']:.0f}% {p['power']:.0f}W {p['temp']:.0f}℃ ｜ "
+            text=f"GPU0 峰值 {p['util']:.0f}% {p['power']:.0f}W {p['temp']:.0f}℃ ｜ "
                  f"CPU {cp['util']:.0f}% {cp['power']:.0f}W {cp['temp']:.0f}℃")
         draw_graph()
 

@@ -44,19 +44,8 @@ foreach ($c in $cands) {
 }
 if (-not $lhm) { Write-State (Now 'LibreHardwareMonitorLib.dll not found'); exit 1 }
 
-# Copy the library to %TEMP% first: LoadFrom the default-workspace folder is blocked (0x80131515)
-$libDir = Join-Path $outDir 'lhm_lib'
-$need = (-not (Test-Path -LiteralPath (Join-Path $libDir 'LibreHardwareMonitorLib.dll')))
-if (-not $need) {
-    $a = Get-Item -LiteralPath (Join-Path $lhm 'LibreHardwareMonitorLib.dll')
-    $b = Get-Item -LiteralPath (Join-Path $libDir 'LibreHardwareMonitorLib.dll')
-    if ($a.Length -ne $b.Length) { $need = $true }
-}
-if ($need) {
-    New-Item -ItemType Directory -Force -Path $libDir | Out-Null
-    Copy-Item -Path (Join-Path $lhm '*') -Destination $libDir -Recurse -Force
-    Get-ChildItem -LiteralPath $libDir -File | Unblock-File -ErrorAction SilentlyContinue
-}
+# Load directly from the selected installation, never from a stale TEMP copy.
+$libDir = $lhm
 try {
     [void][System.Reflection.Assembly]::LoadFrom((Join-Path $libDir 'LibreHardwareMonitorLib.dll'))
     $comp = New-Object LibreHardwareMonitor.Hardware.Computer
